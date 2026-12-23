@@ -161,10 +161,7 @@ pub(crate) fn apng_dimensions(bytes: &[u8]) -> DecodeResult<(u32, u32)> {
 
 /// Per-frame delays in milliseconds, in stream order, read from the `fcTL` chunks without decoding
 /// any pixels.
-pub(crate) fn apng_frame_infos(bytes: &[u8]) -> DecodeResult<Box<[FrameInfo]>> {
-  let (width, height) = apng_dimensions(bytes)?;
-  let frame_pixels = width as u64 * height as u64;
-  let mut total_pixels = 0_u64;
+pub(crate) fn apng_frame_infos(bytes: &[u8], max_frames: usize) -> DecodeResult<Box<[FrameInfo]>> {
   let mut frames = Vec::new();
 
   let mut declared_frames = usize::MAX;
@@ -180,12 +177,7 @@ pub(crate) fn apng_frame_infos(bytes: &[u8]) -> DecodeResult<Box<[FrameInfo]>> {
     if &id != b"fcTL" {
       continue;
     }
-    if frames.len() >= MAX_ANIMATION_FRAMES.min(declared_frames) {
-      break;
-    }
-
-    total_pixels += frame_pixels;
-    if total_pixels > MAX_ANIMATION_TOTAL_PIXELS {
+    if frames.len() >= max_frames.min(declared_frames) {
       break;
     }
 
@@ -768,6 +760,11 @@ mod tests {
   fn the_timeline_stops_at_the_frames_actl_declares() {
     let bytes = edit_chunk(paletted_apng(), b"acTL", 0, |data| data[3] = 2);
 
-    assert_eq!(apng_frame_infos(&bytes).unwrap().len(), 2);
+    assert_eq!(
+      apng_frame_infos(&bytes, MAX_ANIMATION_FRAMES)
+        .unwrap()
+        .len(),
+      2
+    );
   }
 }

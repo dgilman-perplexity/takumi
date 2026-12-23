@@ -48,6 +48,7 @@ export type {
   CacheMode,
   CacheOptions,
   FontCacheOptions,
+  ImageLimits,
   RendererOptions,
 } from "../pkg/takumi_pdf_wasm";
 export type { FontLoader, ImagesInput, PrepareImagesInput } from "@takumi-rs/bindings-js";

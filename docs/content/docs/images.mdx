@@ -257,11 +257,34 @@ An image that downloads but cannot be decoded, such as an error page served with
 
 ## Decode limits
 
-Takumi rejects oversized images when it decodes them. The limits protect servers from decode bombs, which are small files that declare huge dimensions to force huge allocations.
+A small download can decode to a large bitmap. If your server renders small cards from remote images, lower the limits on the source images when you create the renderer. Drawing an image in a smaller box does not change its source dimensions.
 
-| Input                       | Limit                                                      |
-| --------------------------- | ---------------------------------------------------------- |
-| Image                       | 8192 × 8192 pixels                                         |
-| Animated GIF, APNG, or WebP | 4 × 8192 × 8192 pixels summed over all frames <sup>1</sup> |
+```ts twoslash title="Limit source images"
+import { Renderer } from "@takumi-rs/core";
 
-<sup>1</sup> Frames past 1024 are dropped.
+const renderer = new Renderer({
+  imageLimits: {
+    maxDimension: 2048, // [!code highlight]
+    maxPixels: 2_000_000,
+    maxAnimationTotalPixels: 8_000_000,
+    maxAnimationFrames: 30,
+  },
+});
+```
+
+The same options work with `@takumi-rs/wasm`. Pass `{ renderer }` to `render` or `ImageResponse` to use these limits. Each renderer keeps its own limits, even when [caching](/docs/caching) is off.
+
+| Option                    | What it counts                           | Default and maximum |
+| ------------------------- | ---------------------------------------- | ------------------: |
+| `maxDimension`            | Pixels on either edge                    |                8192 |
+| `maxPixels`               | Pixels in one bitmap or animation canvas |          67,108,864 |
+| `maxAnimationTotalPixels` | Full canvas pixels summed over frames    |         268,435,456 |
+| `maxAnimationFrames`      | Frames in one animation                  |                1024 |
+
+The constructor rounds each number to the nearest integer and rejects values outside 1 through the maximum. Omit `imageLimits` or pass an empty object to keep the existing decode behavior. Setting any field applies all four limits, using the defaults above for unspecified fields.
+
+Takumi leaves out an image that exceeds either size limit. For GIF, APNG and animated WebP it plays only the initial frames that fit both animation limits. A 1000 × 1000 animation with the settings above loops over at most eight frames. If even the first frame does not fit, Takumi leaves out the image. The render still succeeds.
+
+In Rust, start with `ImageLimits::default()` and pass your limits to `CacheOptions::builder().image_limits(limits).build()`. Rust caps each value at its default instead of returning a configuration error. Zero for either size limit excludes all bitmaps. Zero for either animation limit excludes all animations, including single-frame GIFs.
+
+These limits apply per encoded bitmap, not to raw pixels, SVG drawing surfaces, the output size or total process memory.

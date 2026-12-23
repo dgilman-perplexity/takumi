@@ -17,9 +17,56 @@ const sansData = await Bun.file("../assets/fonts/geist/Geist[wght].woff2").array
 
 /** Runs the cache suites against a binding's `Renderer`. */
 export function testCache(Renderer: BindingRenderer): void {
+  testImageLimits(Renderer);
   testCacheStats(Renderer);
   testFontCache(Renderer);
   testFontEviction(Renderer);
+}
+
+function testImageLimits(Renderer: BindingRenderer) {
+  const src = "picture";
+  const size = 32;
+  const node = image({ src, width: size, height: size });
+  const options = { width: size, height: size, format: "raw" };
+
+  test("treats undefined image limits like an omitted option", async () => {
+    const input = { ...options, images: [{ src, data: imageData }] };
+    const expected = await new Renderer().render(node, input);
+    expect(await new Renderer({ imageLimits: undefined }).render(node, input)).toEqual(expected);
+  });
+
+  test("leaves out oversized images without failing the render", async () => {
+    const logoEdge = 128;
+    const gifEdge = 200;
+    const gif = await Bun.file(
+      "../takumi/tests/fixtures-generated/animated_png_image_source.gif",
+    ).arrayBuffer();
+    const href = `data:image/png;base64,${Buffer.from(imageData).toString("base64")}`;
+    const svg = new TextEncoder().encode(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><image width="${size}" height="${size}" href="${href}"/></svg>`,
+    );
+    const renderer = new Renderer();
+    const empty = await renderer.render(node, options);
+
+    for (const [data, imageLimits] of [
+      [imageData, { maxDimension: logoEdge - 1 }],
+      [imageData, { maxPixels: logoEdge * logoEdge - 1 }],
+      [gif, { maxAnimationTotalPixels: gifEdge * gifEdge - 1 }],
+      [svg, { maxDimension: logoEdge - 1 }],
+    ] as const) {
+      const input = { ...options, images: [{ src, data }] };
+      expect(await renderer.render(node, input)).not.toEqual(empty);
+      expect(await new Renderer({ imageLimits }).render(node, input)).toEqual(empty);
+    }
+  });
+
+  test("rejects invalid image limits at construction", () => {
+    for (const maxAnimationFrames of [0, -1, Infinity, NaN, Number.MAX_SAFE_INTEGER]) {
+      expect(() => new Renderer({ imageLimits: { maxAnimationFrames } })).toThrow(
+        /maxAnimationFrames/,
+      );
+    }
+  });
 }
 
 function testCacheStats(Renderer: BindingRenderer) {

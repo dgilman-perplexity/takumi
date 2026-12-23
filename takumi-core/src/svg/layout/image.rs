@@ -10,6 +10,8 @@ use super::{
   object::{Container, LayoutClip, LayoutDocument, LayoutObject, Picture, PictureContent},
   view_box::PreserveAspectRatio,
 };
+#[cfg(any(feature = "png", feature = "webp"))]
+use crate::resources::image::AnimatedFormat;
 #[cfg(feature = "gif")]
 use crate::resources::image_decoder::{decode_gif_frames, gif_dimensions};
 use crate::{
@@ -227,6 +229,13 @@ impl SvgLayout<'_> {
     match source {
       Source::Bitmap(data) => {
         let (width, height) = bitmap_dimensions(&data)?.ok()?;
+        if let Some(limits) = self.styles.root_context().cache().image_limits() {
+          limits.check(width, height).ok()?;
+          #[cfg(any(feature = "png", feature = "webp"))]
+          if AnimatedFormat::detect(&data).is_some() {
+            limits.frame_limit(width, height).ok()?;
+          }
+        }
         let size = positive_size(width as f32, height as f32)?;
 
         Some((
@@ -255,7 +264,12 @@ impl SvgLayout<'_> {
 
   #[cfg(feature = "gif")]
   fn gif_content(&mut self, data: Vec<u8>) -> Option<(PictureContent, Size<f32>)> {
-    let (width, height) = gif_dimensions(&data).ok()?;
+    let limits = self.styles.root_context().cache().image_limits();
+    let (width, height) = gif_dimensions(&data, limits).ok()?;
+    if let Some(limits) = limits {
+      limits.check(width, height).ok()?;
+      limits.frame_limit(width, height).ok()?;
+    }
     let size = positive_size(width as f32, height as f32)?;
 
     // A frame decodes to four bytes a pixel.

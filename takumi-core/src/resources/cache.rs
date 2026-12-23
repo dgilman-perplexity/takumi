@@ -36,7 +36,7 @@ use crate::{
   resources::{
     glyph_cache::{self, CachedGlyph, GlyphCache, GlyphKey},
     held_fonts::{HeldFont, HeldFonts},
-    image::{ImageCacheMode, ImageError, ImageResult, ImageSource},
+    image::{ImageCacheMode, ImageError, ImageLimits, ImageResult, ImageSource},
     image_buffer::ImageBuffer,
   },
   style::{
@@ -56,6 +56,7 @@ const SHARD_BYTES: u64 = 64 << 20;
 pub struct Cache(Arc<Caches>);
 
 struct Caches {
+  image_limits: Option<ImageLimits>,
   pool: Arc<Pool>,
   images: KindStore<ImageSource>,
   sized_images: KindStore<Arc<ImageBuffer>>,
@@ -78,6 +79,9 @@ struct Caches {
 #[non_exhaustive]
 #[builder(build_method(into = Cache))]
 pub struct CacheOptions {
+  /// A zero size limit excludes all bitmaps; a zero animation limit excludes all animations.
+  #[builder(default, setter(strip_option))]
+  pub image_limits: Option<ImageLimits>,
   /// The bytes every kind of data shares. Approximate: entries are weighed by estimated size.
   #[builder(default = CacheOptions::DEFAULT_MAX_BYTES)]
   pub max_bytes: u64,
@@ -118,6 +122,7 @@ impl Default for CacheOptions {
   fn default() -> Self {
     Self {
       max_bytes: Self::DEFAULT_MAX_BYTES,
+      image_limits: None,
       images: ImageCacheMode::default(),
       glyphs: glyph_cache::default_mode(),
       fonts: ImageCacheMode::default(),
@@ -130,6 +135,7 @@ impl From<CacheOptions> for Cache {
     let pool = Arc::new(Pool::new(options));
 
     Self(Arc::new(Caches {
+      image_limits: options.image_limits,
       images: KindStore::new(&pool),
       sized_images: KindStore::new(&pool),
       encoded_images: KindStore::new(&pool),
@@ -156,6 +162,10 @@ impl Default for Cache {
 }
 
 impl Cache {
+  pub(crate) fn image_limits(&self) -> Option<ImageLimits> {
+    self.0.image_limits
+  }
+
   /// The cache every render without one of its own shares, with the default size.
   pub fn shared() -> Self {
     static SHARED: LazyLock<Cache> = LazyLock::new(Cache::default);
@@ -176,12 +186,12 @@ impl Cache {
     if matches!(mode, ImageCacheMode::None) {
       return match self.0.images.get(hash) {
         Some(source) => Ok(source),
-        None => ImageSource::from_bytes_uncached(bytes),
+        None => ImageSource::from_bytes_keyed(bytes, None, self.image_limits()),
       };
     }
 
     self.0.images.get_or_insert_with(hash, || {
-      let source = ImageSource::from_bytes_keyed(bytes, hash)?;
+      let source = ImageSource::from_bytes_keyed(bytes, Some(hash), self.image_limits())?;
       let bytes = source.estimated_bytes();
 
       Ok(Weighed::new(source, bytes))

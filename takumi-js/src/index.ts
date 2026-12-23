@@ -18,6 +18,7 @@ export type {
   Font,
   FontDetails,
   FontLoader,
+  ImageLimits,
   ImageSource,
   Keyframes,
   KeyframesMap,

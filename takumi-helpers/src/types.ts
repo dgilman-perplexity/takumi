@@ -187,8 +187,22 @@ export interface CacheKindStats {
   evictions: number;
 }
 
+/** Decode limits per source, in pixels of the original image. */
+export interface ImageLimits {
+  /** Longest edge in pixels. */
+  maxDimension?: number;
+  /** Pixels in a still image or one animation canvas. */
+  maxPixels?: number;
+  /** Canvas pixels across the frames of one animation. */
+  maxAnimationTotalPixels?: number;
+  /** Frames retained on one animation timeline. */
+  maxAnimationFrames?: number;
+}
+
 /** Options for constructing a renderer. */
 export interface RendererOptions {
+  /** Lower the built-in limits on decoding an image. */
+  imageLimits?: ImageLimits;
   /** The memory the renderer keeps across renders. */
   cache?: CacheOptions;
   /** @deprecated Use `cache.maxBytes`. */

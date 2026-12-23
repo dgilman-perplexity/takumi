@@ -203,22 +203,14 @@ fn webp_chunks(bytes: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8])> {
 /// Per-frame delays in milliseconds, in stream order, read from the `ANMF` headers without decoding
 /// any pixels.
 #[cfg(feature = "webp")]
-pub(crate) fn webp_frame_infos(bytes: &[u8]) -> DecodeResult<Box<[FrameInfo]>> {
-  let (width, height) = webp_dimensions(bytes)?;
-  let frame_pixels = width as u64 * height as u64;
-  let mut total_pixels = 0_u64;
+pub(crate) fn webp_frame_infos(bytes: &[u8], max_frames: usize) -> DecodeResult<Box<[FrameInfo]>> {
   let mut frames = Vec::new();
 
   for (id, payload) in webp_chunks(bytes) {
     if &id != b"ANMF" {
       continue;
     }
-    if frames.len() >= MAX_ANIMATION_FRAMES {
-      break;
-    }
-
-    total_pixels += frame_pixels;
-    if total_pixels > MAX_ANIMATION_TOTAL_PIXELS {
+    if frames.len() >= max_frames {
       break;
     }
 

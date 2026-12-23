@@ -46,9 +46,7 @@ mod webp;
 #[cfg(any(feature = "png", feature = "webp"))]
 pub(crate) use self::frames::covers_canvas;
 #[cfg(any(feature = "png", feature = "gif", feature = "webp"))]
-pub(crate) use self::frames::{
-  Dispose, FrameInfo, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_PIXELS, needs_previous_frame,
-};
+pub(crate) use self::frames::{Dispose, FrameInfo, needs_previous_frame};
 #[cfg(feature = "gif")]
 pub(crate) use self::gif::{
   decode_gif_frame_alone, decode_gif_frames, gif_dimensions, gif_frame_infos, is_gif,
@@ -148,10 +146,62 @@ pub(crate) type DecodeResult<T> = Result<T, DecodeError>;
 /// Maximum decoded image edge length.
 pub(super) const MAX_IMAGE_DIMENSION: u32 = 8192;
 
-/// Decoded images above this pixel count are rejected (RGBA cost = 4x). 8192 x 8192 — far above any
-/// sane OG-image asset, far below OOM territory.
-#[cfg(feature = "webp")]
 const MAX_IMAGE_PIXELS: u64 = MAX_IMAGE_DIMENSION as u64 * MAX_IMAGE_DIMENSION as u64;
+const MAX_ANIMATION_TOTAL_PIXELS: u64 = 4 * MAX_IMAGE_PIXELS;
+const MAX_ANIMATION_FRAMES: usize = 1024;
+
+/// Per-source decode limits, each capped at its value in [`ImageLimits::default`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ImageLimits {
+  /// Longest edge in pixels.
+  pub max_dimension: u32,
+  /// Pixels in a still image or one animation canvas.
+  pub max_pixels: u64,
+  /// Canvas pixels across the frames of one animation.
+  pub max_animation_total_pixels: u64,
+  /// Frames retained on one animation timeline.
+  pub max_animation_frames: usize,
+}
+
+impl Default for ImageLimits {
+  fn default() -> Self {
+    Self {
+      max_dimension: MAX_IMAGE_DIMENSION,
+      max_pixels: MAX_IMAGE_PIXELS,
+      max_animation_total_pixels: MAX_ANIMATION_TOTAL_PIXELS,
+      max_animation_frames: MAX_ANIMATION_FRAMES,
+    }
+  }
+}
+
+impl ImageLimits {
+  pub(crate) fn check(self, width: u32, height: u32) -> DecodeResult<()> {
+    if width.max(height) > self.max_dimension.min(MAX_IMAGE_DIMENSION)
+      || u64::from(width) * u64::from(height) > self.max_pixels.min(MAX_IMAGE_PIXELS)
+    {
+      return Err(DecodeError::OverBudget(width, height));
+    }
+    Ok(())
+  }
+
+  #[cfg(any(feature = "png", feature = "gif", feature = "webp"))]
+  pub(crate) fn frame_limit(self, width: u32, height: u32) -> DecodeResult<usize> {
+    let pixels = u64::from(width) * u64::from(height);
+    let frames = self
+      .max_animation_total_pixels
+      .min(MAX_ANIMATION_TOTAL_PIXELS)
+      / pixels.max(1);
+    let limit = self
+      .max_animation_frames
+      .min(MAX_ANIMATION_FRAMES)
+      .min(frames as usize);
+    if limit == 0 {
+      return Err(DecodeError::OverBudget(width, height));
+    }
+    Ok(limit)
+  }
+}
 
 /// Rejects decoded images whose pixel count exceeds [`MAX_IMAGE_PIXELS`].
 #[cfg(feature = "webp")]
@@ -366,6 +416,57 @@ pub(super) fn rgba_buffer(data: Vec<u8>, (width, height): (u32, u32)) -> DecodeR
 mod tests {
   use super::*;
   use crate::resources::image::ImageError;
+
+  #[test]
+  fn default_frame_limit_matches_the_running_canvas_budget() {
+    let limits = ImageLimits::default();
+    let edge = MAX_IMAGE_DIMENSION;
+    let threshold =
+      (MAX_ANIMATION_TOTAL_PIXELS / MAX_ANIMATION_FRAMES as u64 / u64::from(edge)) as u32;
+    for height in [0, 1, threshold, threshold + 1, edge - 1, edge] {
+      let width = edge;
+      let pixels = u64::from(width) * u64::from(height);
+      let mut total = 0;
+      let mut frames = 0;
+      while frames < MAX_ANIMATION_FRAMES && total + pixels <= MAX_ANIMATION_TOTAL_PIXELS {
+        total += pixels;
+        frames += 1;
+      }
+      assert_eq!(limits.frame_limit(width, height).unwrap(), frames);
+    }
+  }
+
+  #[test]
+  fn image_limits_cannot_raise_the_builtin_caps() {
+    let limits = ImageLimits {
+      max_dimension: u32::MAX,
+      max_pixels: u64::MAX,
+      max_animation_total_pixels: u64::MAX,
+      max_animation_frames: usize::MAX,
+    };
+    let edge = MAX_IMAGE_DIMENSION;
+    assert!(limits.check(edge + 1, 1).is_err());
+    assert_eq!(limits.frame_limit(1, 1).unwrap(), MAX_ANIMATION_FRAMES);
+    assert_eq!(
+      limits.frame_limit(edge, edge).unwrap() as u64,
+      MAX_ANIMATION_TOTAL_PIXELS / MAX_IMAGE_PIXELS
+    );
+  }
+
+  #[test]
+  fn zero_excludes_the_kind_of_image_it_limits() {
+    let mut limits = ImageLimits {
+      max_animation_frames: 0,
+      ..ImageLimits::default()
+    };
+    assert!(limits.check(1, 1).is_ok());
+    assert!(limits.frame_limit(1, 1).is_err());
+    limits.max_animation_frames = MAX_ANIMATION_FRAMES;
+    limits.max_animation_total_pixels = 0;
+    assert!(limits.frame_limit(0, 0).is_err());
+    limits.max_pixels = 0;
+    assert!(limits.check(1, 1).is_err());
+  }
 
   #[test]
   fn decode_failure_is_reachable_from_the_public_error() {

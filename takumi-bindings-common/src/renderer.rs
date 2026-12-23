@@ -1,20 +1,25 @@
 //! The options a renderer is constructed with, which every binding takes, and the cache statistics
 //! every binding reports.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use takumi_core::resources::{
   cache::{
     Cache, CacheKindStats as PoolKindStats, CacheMemoryStats as PoolMemoryStats,
     CacheOptions as PoolOptions,
   },
   glyph_cache,
-  image::ImageCacheMode,
+  image::{ImageCacheMode, ImageLimits},
 };
+
+use crate::number::round_within;
 
 /// Options for constructing a renderer.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererOptions {
+  /// Per-source decode limits.
+  #[serde(default, deserialize_with = "image_limits")]
+  pub image_limits: Option<ImageLimits>,
   /// The memory the renderer keeps across renders.
   pub cache: Option<CacheOptions>,
   /// The old name of [`CacheOptions::max_bytes`].
@@ -22,6 +27,50 @@ pub struct RendererOptions {
   /// The old bound on the bytes of fonts, which `0` sets [`CacheOptions::fonts`] to
   /// [`ImageCacheMode::None`] for, unless `fonts` is set.
   pub font_cache_max_bytes: Option<f64>,
+}
+
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ImageLimitOptions {
+  max_dimension: Option<f64>,
+  max_pixels: Option<f64>,
+  max_animation_total_pixels: Option<f64>,
+  max_animation_frames: Option<f64>,
+}
+
+fn image_limits<'de, D: Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<ImageLimits>, D::Error> {
+  let Some(input) = Option::<ImageLimitOptions>::deserialize(deserializer)? else {
+    return Ok(None);
+  };
+  if input == ImageLimitOptions::default() {
+    return Ok(None);
+  }
+  let mut limits = ImageLimits::default();
+  if let Some(value) = input.max_dimension {
+    limits.max_dimension = round_within("maxDimension", value, 1.0, limits.max_dimension.into())?;
+  }
+  if let Some(value) = input.max_pixels {
+    limits.max_pixels = round_within("maxPixels", value, 1.0, limits.max_pixels as f64)?;
+  }
+  if let Some(value) = input.max_animation_total_pixels {
+    limits.max_animation_total_pixels = round_within(
+      "maxAnimationTotalPixels",
+      value,
+      1.0,
+      limits.max_animation_total_pixels as f64,
+    )?;
+  }
+  if let Some(value) = input.max_animation_frames {
+    limits.max_animation_frames = round_within(
+      "maxAnimationFrames",
+      value,
+      1.0,
+      limits.max_animation_frames as f64,
+    )?;
+  }
+  Ok(Some(limits))
 }
 
 /// The memory a renderer keeps across renders, in JavaScript byte counts, and which kinds of data
@@ -44,6 +93,7 @@ impl RendererOptions {
   pub fn cache(&self) -> Cache {
     let cache = self.cache.unwrap_or_default();
     let mut options = PoolOptions::default();
+    options.image_limits = self.image_limits;
 
     options.max_bytes = cache
       .max_bytes
@@ -147,6 +197,12 @@ mod tests {
 
   use super::*;
   use takumi_core::geometry::CoverageMask;
+
+  #[test]
+  fn empty_image_limits_keep_the_default_decode_path() {
+    assert!(options(r#"{ "imageLimits": null }"#).image_limits.is_none());
+    assert!(options(r#"{ "imageLimits": {} }"#).image_limits.is_none());
+  }
 
   fn options(json: &str) -> RendererOptions {
     serde_json::from_str(json).unwrap()

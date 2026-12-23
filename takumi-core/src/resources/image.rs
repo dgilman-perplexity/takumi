@@ -1,7 +1,7 @@
 //! Image sources, their decoding, and the cache of decoded resources.
 
 #[cfg(any(feature = "png", feature = "gif", feature = "webp"))]
-use super::animated::AnimatedFormat;
+pub(crate) use super::animated::AnimatedFormat;
 #[cfg(any(feature = "png", feature = "gif", feature = "webp"))]
 pub use super::animated::AnimatedSource;
 #[cfg(feature = "svg-sizing")]
@@ -22,9 +22,9 @@ use crate::geometry::Point;
 use crate::geometry::Size;
 #[cfg(feature = "svg")]
 use crate::layout::node::Node;
-pub use crate::resources::image_decoder::DecodeFailure;
 #[cfg(not(all(feature = "png", feature = "jpeg", feature = "webp", feature = "gif")))]
 use crate::resources::image_decoder::decoder_compiled_out;
+pub use crate::resources::image_decoder::{DecodeFailure, ImageLimits};
 #[cfg(all(feature = "svg-sizing", any(test, not(feature = "svg"))))]
 use crate::resources::svg_size::SvgSize;
 #[cfg(feature = "svg-raster")]
@@ -605,28 +605,32 @@ impl ImageSource {
 
   /// Loads an image from bytes, as an SVG document when they look like one.
   pub fn from_bytes(bytes: &[u8]) -> ImageResult {
-    Self::from_svg_or_animated_bytes(bytes, || Some(xxh3_64(bytes)))
+    Self::from_svg_or_animated_bytes(bytes, || Some(xxh3_64(bytes)), None)
       .unwrap_or_else(|| Self::from_still_bytes(bytes))
   }
 
-  /// [`from_bytes`](Self::from_bytes), with nothing kept in a cache.
-  pub(crate) fn from_bytes_uncached(bytes: &[u8]) -> ImageResult {
-    Self::from_svg_or_animated_bytes(bytes, || None)
-      .unwrap_or_else(|| Self::from_still_bytes(bytes))
-  }
-
-  /// [`from_bytes`](Self::from_bytes), with bitmaps decoding at draw size into the cache under
-  /// `hash`.
-  pub(crate) fn from_bytes_keyed(bytes: &[u8], hash: u64) -> ImageResult {
-    if let Some(source) = Self::from_svg_or_animated_bytes(bytes, || Some(hash)) {
+  /// Bitmaps with a cache key decode at draw size, the rest immediately.
+  pub(crate) fn from_bytes_keyed(
+    bytes: &[u8],
+    hash: Option<u64>,
+    limits: Option<ImageLimits>,
+  ) -> ImageResult {
+    if let Some(source) = Self::from_svg_or_animated_bytes(bytes, || hash, limits) {
       return source;
     }
 
-    match bitmap_dimensions(bytes) {
-      Some(Ok((width, height))) => Ok(Self::encoded(bytes, (width, height), Some(hash))),
-      Some(Err(error)) => Err(ImageError::decode(error)),
-      None => Self::from_still_bytes(bytes),
+    if (hash.is_some() || limits.is_some())
+      && let Some(dimensions) = bitmap_dimensions(bytes)
+    {
+      let (width, height) = dimensions.map_err(ImageError::decode)?;
+      if let Some(limits) = limits {
+        limits.check(width, height).map_err(ImageError::decode)?;
+      }
+      if hash.is_some() {
+        return Ok(Self::encoded(bytes, (width, height), hash));
+      }
     }
+    Self::from_still_bytes(bytes)
   }
 
   /// The SVG or animated source `bytes` hold, or `None` for a still bitmap. `key` keys the SVG's
@@ -635,6 +639,11 @@ impl ImageSource {
   fn from_svg_or_animated_bytes(
     bytes: &[u8],
     key: impl FnOnce() -> Option<u64>,
+    #[cfg_attr(
+      not(any(feature = "png", feature = "gif", feature = "webp")),
+      allow(unused_variables)
+    )]
+    limits: Option<ImageLimits>,
   ) -> Option<ImageResult> {
     #[cfg(feature = "svg-sizing")]
     if let Ok(text) = from_utf8(bytes)
@@ -645,7 +654,7 @@ impl ImageSource {
 
     #[cfg(any(feature = "png", feature = "gif", feature = "webp"))]
     if let Some(format) = AnimatedFormat::detect(bytes) {
-      return Some(AnimatedSource::from_bytes(format, bytes).map(ImageSource::Animated));
+      return Some(AnimatedSource::from_bytes(format, bytes, limits).map(ImageSource::Animated));
     }
 
     None
@@ -969,7 +978,8 @@ pub enum ImageCacheMode {
 mod encoded_tests {
   use std::sync::Arc;
 
-  use super::{ImageCacheMode, RenderedImage};
+  use super::{DecodeFailure, ImageCacheMode, ImageLimits, RenderedImage};
+  use crate::resources::cache::CacheOptions;
   use crate::{
     context::RenderContext,
     resources::{cache::Cache, image::ImageSource, image_buffer::ImageBuffer},
@@ -998,6 +1008,24 @@ mod encoded_tests {
       .unwrap()
       .encode_png()
       .unwrap()
+  }
+
+  #[test]
+  fn image_limits_apply_with_or_without_retention() {
+    let limits = ImageLimits {
+      max_dimension: 4,
+      max_pixels: 8,
+      ..ImageLimits::default()
+    };
+    for mode in [ImageCacheMode::Auto, ImageCacheMode::None] {
+      let cache = CacheOptions::builder().image_limits(limits).build();
+      cache.decode_image(&sized_png_bytes(4, 2), mode).unwrap();
+      for (width, height) in [(5, 1), (1, 5), (3, 3)] {
+        let bytes = sized_png_bytes(width, height);
+        let error = cache.decode_image(&bytes, mode).unwrap_err();
+        assert_eq!(error.decode_failure(), Some(DecodeFailure::TooLarge));
+      }
+    }
   }
 
   fn rendered_buffer(
@@ -1080,6 +1108,8 @@ mod tests {
   };
 
   use super::*;
+  #[cfg(feature = "png")]
+  use crate::resources::cache::CacheOptions;
 
   /// `SvgSize` reads the root element only; the canvas of the laid out document and the intrinsic
   /// rules the backends used before must agree with it on every SVG in the repo.
@@ -1378,20 +1408,68 @@ mod tests {
   }
 
   #[cfg(feature = "png")]
+  fn three_frame_images() -> Vec<(&'static str, Vec<u8>)> {
+    const FRAMES: &[(usize, u32)] = &[(0, 100), (1, 100), (2, 100)];
+    vec![
+      #[cfg(feature = "gif")]
+      ("gif", encoded_gif(FRAMES)),
+      ("apng", encoded_apng(FRAMES)),
+      #[cfg(feature = "webp")]
+      ("webp", encoded_animated_webp(FRAMES)),
+    ]
+  }
+
+  #[cfg(feature = "png")]
+  #[test]
+  fn animation_limits_keep_only_whole_canvas_frames() {
+    const CANVAS: u64 = 4 * 4;
+    for (format, bytes) in three_frame_images() {
+      for (frames, pixels, expected) in [
+        (3, 3 * CANVAS, 2),
+        (2, 3 * CANVAS, 0),
+        (3, 3 * CANVAS - 1, 0),
+      ] {
+        let limits = ImageLimits {
+          max_animation_frames: frames,
+          max_animation_total_pixels: pixels,
+          ..ImageLimits::default()
+        };
+        let cache = CacheOptions::builder().image_limits(limits).build();
+        let Ok(ImageSource::Animated(source)) = cache.decode_image(&bytes, ImageCacheMode::Auto)
+        else {
+          unreachable!("valid {format}");
+        };
+        assert_eq!(
+          source.frame_at_time(150).pixel(2, 2),
+          FRAME_COLORS[1],
+          "{format}"
+        );
+        assert_eq!(
+          source.frame_at_time(250).pixel(2, 2),
+          FRAME_COLORS[expected],
+          "{format}"
+        );
+      }
+      let limits = ImageLimits {
+        max_animation_total_pixels: CANVAS - 1,
+        ..ImageLimits::default()
+      };
+      let cache = CacheOptions::builder().image_limits(limits).build();
+      let error = cache
+        .decode_image(&bytes, ImageCacheMode::None)
+        .unwrap_err();
+      assert_eq!(
+        error.decode_failure(),
+        Some(DecodeFailure::TooLarge),
+        "{format}"
+      );
+    }
+  }
+
+  #[cfg(feature = "png")]
   #[test]
   fn seeking_a_frame_matches_replaying_to_it() {
-    let sources: Vec<(&str, Vec<u8>)> = vec![
-      #[cfg(feature = "gif")]
-      ("gif", encoded_gif(&[(0, 100), (1, 100), (2, 100)])),
-      ("apng", encoded_apng(&[(0, 100), (1, 100), (2, 100)])),
-      #[cfg(feature = "webp")]
-      (
-        "webp",
-        encoded_animated_webp(&[(0, 100), (1, 100), (2, 100)]),
-      ),
-    ];
-
-    for (format, bytes) in sources {
+    for (format, bytes) in three_frame_images() {
       let Ok(ImageSource::Animated(_)) = ImageSource::from_bytes(&bytes) else {
         unreachable!("valid {format}");
       };

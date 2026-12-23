@@ -50,6 +50,7 @@ export type {
   Glyph,
   Gradient,
   IgnoredDeclaration,
+  ImageLimits,
   ImagePaint,
   ImageSource,
   Matrix,

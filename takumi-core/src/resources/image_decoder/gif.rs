@@ -8,8 +8,8 @@ use gif::{
 
 use super::{
   DecodeError, DecodeFailure, DecodeResult, DecodeTarget, DetectedImageFormat, Dispose, FrameInfo,
-  MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_PIXELS, check_dimensions, detect_image_format,
-  fit_to_target,
+  ImageLimits, MAX_ANIMATION_FRAMES, MAX_ANIMATION_TOTAL_PIXELS, check_dimensions,
+  detect_image_format, fit_to_target,
 };
 use crate::{geometry::Rect, resources::image_buffer::ImageBuffer};
 
@@ -59,41 +59,41 @@ fn frame_rect(frame: &Frame) -> Rect<u32> {
 }
 
 /// GIF logical screen dimensions from the header; decodes no frame.
-pub(crate) fn gif_dimensions(bytes: &[u8]) -> DecodeResult<(u32, u32)> {
-  let decoder = gif_decoder(bytes)?;
+pub(crate) fn gif_dimensions(
+  bytes: &[u8],
+  limits: Option<ImageLimits>,
+) -> DecodeResult<(u32, u32)> {
+  let mut decoder = gif_decoder(bytes)?;
+  if let Some(limits) = limits
+    && let Some(frame) = decoder.next_frame_info().map_err(gif_decode_error)?
+  {
+    limits.check(frame.width.into(), frame.height.into())?;
+  }
   Ok((decoder.width() as u32, decoder.height() as u32))
 }
 
 /// Per-frame delays in milliseconds, in stream order (first frame included), without decoding any
 /// pixels.
-pub(crate) fn gif_frame_infos(bytes: &[u8]) -> DecodeResult<Box<[FrameInfo]>> {
+pub(crate) fn gif_frame_infos(
+  bytes: &[u8],
+  max_frames: usize,
+  limits: ImageLimits,
+) -> DecodeResult<Box<[FrameInfo]>> {
   let mut options = DecodeOptions::new();
   options.skip_frame_decoding(true);
   let mut decoder = read_gif(options, bytes)?;
 
-  // Stop at the same budgets as `decode_gif_frames`, so the timeline covers
-  // exactly the frames that are decodable.
-  let frame_pixels = decoder.width() as u64 * decoder.height() as u64;
-  let mut total_pixels = 0_u64;
   let mut frames = Vec::new();
-  loop {
-    if frames.len() >= MAX_ANIMATION_FRAMES {
-      break;
-    }
-
+  while frames.len() < max_frames {
     match decoder.read_next_frame() {
       Ok(Some(frame)) => {
-        if let Err(error) = check_frame_size(frame) {
+        if let Err(error) = limits.check(frame.width.into(), frame.height.into()) {
           if frames.is_empty() {
             return Err(error);
           }
           break;
         }
 
-        total_pixels += frame_pixels;
-        if total_pixels > MAX_ANIMATION_TOTAL_PIXELS {
-          break;
-        }
         frames.push(FrameInfo {
           rect: (
             frame.left as u32,
@@ -349,7 +349,7 @@ mod tests {
       Err(DecodeError::OverBudget(65535, 65535))
     ));
     assert!(matches!(
-      gif_frame_infos(&bytes),
+      gif_frame_infos(&bytes, MAX_ANIMATION_FRAMES, ImageLimits::default()),
       Err(DecodeError::OverBudget(65535, 65535))
     ));
     assert!(decode_gif_frame_alone(&bytes, 0, None).is_none());
@@ -433,7 +433,7 @@ mod tests {
   }
 
   fn our_frames(bytes: &[u8], skip: usize) -> Vec<(Vec<u8>, u32)> {
-    let infos = gif_frame_infos(bytes).unwrap();
+    let infos = gif_frame_infos(bytes, MAX_ANIMATION_FRAMES, ImageLimits::default()).unwrap();
     let mut frames = Vec::new();
     let ended = decode_gif_frames(bytes, skip, None, None, &mut |buffer| {
       frames.push((

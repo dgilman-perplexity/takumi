@@ -29,7 +29,7 @@ macro_rules! integer {
   };
 }
 
-integer!(u8, u32, i64);
+integer!(u8, u32, u64, usize, i64);
 
 /// `value` rounded into `T`, or an error naming the JavaScript option `name`.
 pub fn round<T: Integer, E: Error>(name: &str, value: f64) -> Result<T, E> {
@@ -37,7 +37,12 @@ pub fn round<T: Integer, E: Error>(name: &str, value: f64) -> Result<T, E> {
 }
 
 /// `value` rounded into `T` within `min..=max`, or an error naming the JavaScript option `name`.
-fn round_within<T: Integer, E: Error>(name: &str, value: f64, min: f64, max: f64) -> Result<T, E> {
+pub(crate) fn round_within<T: Integer, E: Error>(
+  name: &str,
+  value: f64,
+  min: f64,
+  max: f64,
+) -> Result<T, E> {
   let rounded = value.round();
 
   // `max + 1.0` bounds an integer exclusively, since `i64::MAX as f64` rounds up to 2^63.

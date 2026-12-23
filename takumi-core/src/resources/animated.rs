@@ -16,11 +16,9 @@ use super::image_decoder::{
   decode_webp_frame_alone, decode_webp_frames, is_animated_webp, webp_dimensions, webp_frame_infos,
 };
 use super::{
-  image::ImageError,
+  image::{ImageError, ImageLimits},
   image_buffer::ImageBuffer,
-  image_decoder::{
-    DecodeError, DecodeTarget, FrameInfo, MAX_ANIMATION_FRAMES, needs_previous_frame,
-  },
+  image_decoder::{DecodeError, DecodeTarget, FrameInfo, needs_previous_frame},
 };
 use crate::style::ImageScalingAlgorithm;
 
@@ -62,15 +60,23 @@ impl AnimatedFormat {
     None
   }
 
-  fn dimensions(self, bytes: &[u8]) -> Result<(u32, u32), DecodeError> {
-    match self {
+  fn dimensions(
+    self,
+    bytes: &[u8],
+    limits: Option<ImageLimits>,
+  ) -> Result<(u32, u32), DecodeError> {
+    let (width, height) = match self {
       #[cfg(feature = "gif")]
-      Self::Gif => gif_dimensions(bytes),
+      Self::Gif => gif_dimensions(bytes, limits),
       #[cfg(feature = "png")]
       Self::Apng => apng_dimensions(bytes),
       #[cfg(feature = "webp")]
       Self::WebP => webp_dimensions(bytes),
+    }?;
+    if let Some(limits) = limits {
+      limits.check(width, height)?;
     }
+    Ok((width, height))
   }
 
   /// Frame `index` resampled to `target`, replaying the frames before it, or `None` when the
@@ -114,20 +120,23 @@ impl AnimatedFormat {
   }
 
   /// Per-frame metadata in stream order, read without decoding pixels.
-  fn frame_infos(self, bytes: &[u8]) -> Result<Box<[FrameInfo]>, DecodeError> {
+  fn frame_infos(self, source: &AnimatedInner) -> Result<Box<[FrameInfo]>, DecodeError> {
     match self {
       #[cfg(feature = "gif")]
-      Self::Gif => gif_frame_infos(bytes),
+      Self::Gif => gif_frame_infos(&source.bytes, source.max_frames, source.limits),
       #[cfg(feature = "png")]
-      Self::Apng => apng_frame_infos(bytes),
+      Self::Apng => apng_frame_infos(&source.bytes, source.max_frames),
       #[cfg(feature = "webp")]
-      Self::WebP => webp_frame_infos(bytes),
+      Self::WebP => webp_frame_infos(&source.bytes, source.max_frames),
     }
   }
 }
 
 #[derive(Debug)]
 struct AnimatedInner {
+  max_frames: usize,
+  #[cfg(feature = "gif")]
+  limits: ImageLimits,
   format: AnimatedFormat,
   bytes: Box<[u8]>,
   width: u32,
@@ -166,8 +175,18 @@ impl AnimationTiming {
 }
 
 impl AnimatedSource {
-  pub(crate) fn from_bytes(format: AnimatedFormat, bytes: &[u8]) -> Result<Self, ImageError> {
-    let (width, height) = format.dimensions(bytes).map_err(ImageError::decode)?;
+  pub(crate) fn from_bytes(
+    format: AnimatedFormat,
+    bytes: &[u8],
+    limits: Option<ImageLimits>,
+  ) -> Result<Self, ImageError> {
+    let (width, height) = format
+      .dimensions(bytes, limits)
+      .map_err(ImageError::decode)?;
+    let limits = limits.unwrap_or_default();
+    let max_frames = limits
+      .frame_limit(width, height)
+      .map_err(ImageError::decode)?;
 
     // Decoded only to reject a stream carrying no frame at all; the pixels go.
     if format
@@ -180,6 +199,9 @@ impl AnimatedSource {
 
     Ok(Self {
       inner: Arc::new(AnimatedInner {
+        max_frames,
+        #[cfg(feature = "gif")]
+        limits,
         format,
         bytes: bytes.into(),
         width,
@@ -201,7 +223,7 @@ impl AnimatedSource {
       let frames = self
         .inner
         .format
-        .frame_infos(&self.inner.bytes)
+        .frame_infos(&self.inner)
         .ok()
         .filter(|frames| !frames.is_empty())
         .unwrap_or_else(|| Box::from([FrameInfo::still()]));
@@ -214,7 +236,7 @@ impl AnimatedSource {
   /// Whether the frame can be drawn without the frames before it.
   pub(crate) fn stands_alone(&self, index: usize) -> bool {
     index > 0
-      && index < MAX_ANIMATION_FRAMES
+      && index < self.inner.max_frames
       && !needs_previous_frame(
         &self.timing().frames,
         index,
